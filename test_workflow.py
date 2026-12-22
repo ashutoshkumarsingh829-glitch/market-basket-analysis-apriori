@@ -141,3 +141,77 @@ def test_basket_and_wide_layouts_create_distinct_clean_baskets():
     )
     assert len(wide_rows) == 3
     assert wide_matrix.shape == (2, 2)
+
+
+# ---------------------------------------------------------------------------
+# CSV reading, placeholder cleaning and mlxtend-version handling
+# ---------------------------------------------------------------------------
+from preprocessing import read_csv_bytes  # noqa: E402
+
+
+def test_read_csv_bytes_headerless_ragged_file_keeps_first_basket():
+    raw = b"milk,bread,eggs\nbread\nmilk,eggs\n"
+    data = read_csv_bytes(raw, has_header=False)
+    assert data.shape == (3, 3)
+    assert data.iloc[0].tolist() == ["milk", "bread", "eggs"]
+    assert data.iloc[1].isna().tolist() == [False, True, True]
+
+    _, matrix, stats = preprocess_transactions(data, layout="wide")
+    assert matrix.shape == (3, 3)
+    assert stats["transactions"] == 3
+
+
+def test_read_csv_bytes_header_semicolon_latin1_and_blank_cells():
+    raw = "transaction;product\n1;caf\xe9\n1; \n2;milk\n".encode("latin-1")
+    data = read_csv_bytes(raw, has_header=True)
+    assert list(data.columns) == ["transaction", "product"]
+    assert data["product"].tolist()[0] == "caf\xe9"
+    assert data["product"].isna().sum() == 1  # blank cell became a real missing value
+
+
+def test_read_csv_bytes_rejects_bad_files():
+    with pytest.raises(ValueError, match="empty"):
+        read_csv_bytes(b"   \n ")
+    with pytest.raises(ValueError, match="Excel"):
+        read_csv_bytes(b"PK\x03\x04rest")
+    with pytest.raises(ValueError, match="no transaction rows"):
+        read_csv_bytes(b"transaction,product\n", has_header=True)
+
+
+def test_placeholder_names_and_variants_are_cleaned():
+    source = pd.DataFrame(
+        {
+            "tid": ["1", "1", "1", "2", "2", "2"],
+            "item": ["Whole_Milk", "whole  milk.", "NaN", "N/A", "Bread ", "whole milk"],
+        }
+    )
+    cleaned, matrix, stats = preprocess_transactions(
+        source, layout="long", transaction_columns="tid", product_column="item"
+    )
+    assert sorted(matrix.columns) == ["bread", "whole milk"]
+    assert stats["blank_rows"] == 2          # "NaN" and "N/A"
+    assert stats["duplicate_item_rows"] == 1  # Whole_Milk == whole  milk.
+
+
+def test_rules_work_with_and_without_num_itemsets_argument(monkeypatch):
+    import association_rules as ar
+
+    source = pd.DataFrame(
+        {"t": list("112233"), "p": ["a", "b", "a", "b", "a", "c"]}
+    )
+    _, matrix, _ = preprocess_transactions(
+        source, layout="long", transaction_columns="t", product_column="p"
+    )
+    itemsets = mine_frequent_itemsets(matrix, min_support=0.3, max_len=2)
+    with_n = generate_association_rules(itemsets, 0.5, 0.0, num_transactions=len(matrix))
+    assert not with_n.empty
+
+    # Older mlxtend releases have no ``num_itemsets`` parameter at all.
+    original = ar.mlxtend_association_rules
+
+    def old_signature(df, df_orig=None, null_values=False, metric="confidence", min_threshold=0.8):
+        return original(df, len(matrix), metric=metric, min_threshold=min_threshold)
+
+    monkeypatch.setattr(ar, "mlxtend_association_rules", old_signature)
+    old = generate_association_rules(itemsets, 0.5, 0.0)
+    assert len(old) == len(with_n)

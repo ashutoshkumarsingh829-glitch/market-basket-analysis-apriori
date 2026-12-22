@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -17,7 +17,7 @@ from association_rules import (
     generate_association_rules,
     rules_for_display,
 )
-from preprocessing import preprocess_transactions
+from preprocessing import preprocess_transactions, read_csv_bytes
 from recommendation import recommend_products_with_fallback
 
 
@@ -70,29 +70,16 @@ def rules_cached(
     itemsets: pd.DataFrame,
     min_confidence: float,
     min_lift: float,
+    num_transactions: int,
 ) -> pd.DataFrame:
-    return generate_association_rules(itemsets, min_confidence, min_lift)
+    return generate_association_rules(
+        itemsets, min_confidence, min_lift, num_transactions
+    )
 
 
-def _read_uploaded_csv(uploaded_file: Any) -> pd.DataFrame:
-    """Read an uploaded CSV and report parse/encoding errors to the caller."""
-    contents = uploaded_file.getvalue()
-    if not contents:
-        raise ValueError("The uploaded CSV is empty.")
-    try:
-        data = pd.read_csv(BytesIO(contents), dtype=str, encoding="utf-8-sig")
-    except UnicodeDecodeError as error:
-        raise ValueError(
-            "The CSV must be saved as UTF-8. Re-export it from your spreadsheet "
-            "application and try again."
-        ) from error
-    except pd.errors.EmptyDataError as error:
-        raise ValueError("The uploaded file does not contain a CSV table.") from error
-    except pd.errors.ParserError as error:
-        raise ValueError(f"Could not parse the CSV: {error}") from error
-    if data.empty:
-        raise ValueError("The CSV contains a header but no transaction rows.")
-    return data
+def _read_uploaded_csv(uploaded_file: Any, has_header: bool) -> pd.DataFrame:
+    """Read an uploaded CSV; ValueError messages are shown to the user."""
+    return read_csv_bytes(uploaded_file.getvalue(), has_header=has_header)
 
 
 def _find_column(columns: list[str], names: set[str]) -> str | None:
@@ -119,10 +106,12 @@ def _association_heatmap(
     popular_products: list[str],
 ) -> go.Figure:
     products = popular_products[:15]
-    cooccurrence = transaction_matrix[products].astype(int).T.dot(
-        transaction_matrix[products].astype(int)
-    )
-    cooccurrence.values[range(len(products)), range(len(products))] = 0
+    counts = transaction_matrix[products].astype(int)
+    # Work on a plain, writable numpy copy: with pandas copy-on-write
+    # (pandas 3) ``DataFrame.values`` can be read-only.
+    shared = counts.to_numpy().T @ counts.to_numpy()
+    np.fill_diagonal(shared, 0)
+    cooccurrence = pd.DataFrame(shared, index=products, columns=products)
     figure = px.imshow(
         cooccurrence,
         labels={"x": "Product", "y": "Product", "color": "Shared baskets"},
@@ -155,13 +144,12 @@ if uploaded_file is None:
     dataset_label = "Bundled grocery dataset"
     layout_label = "Long format (one row per item)"
 else:
-    try:
-        source_data = _read_uploaded_csv(uploaded_file)
-    except ValueError as error:
-        st.error(str(error))
-        st.stop()
-    dataset_label = uploaded_file.name
     with st.sidebar:
+        file_has_header = st.checkbox(
+            "First row contains column names",
+            value=True,
+            help="Untick for files where the first row is already a basket.",
+        )
         layout_label = st.selectbox(
             "CSV layout",
             [
@@ -171,6 +159,12 @@ else:
             ],
             help="Choose the structure that matches the uploaded CSV.",
         )
+    try:
+        source_data = _read_uploaded_csv(uploaded_file, file_has_header)
+    except ValueError as error:
+        st.error(str(error))
+        st.stop()
+    dataset_label = uploaded_file.name
 
 layout_map = {
     "Long format (one row per item)": "long",
@@ -234,7 +228,7 @@ with st.sidebar:
         "Minimum support",
         min_value=0.001,
         max_value=1.0,
-        value=0.003,
+        value=0.001,
         step=0.001,
         format="%.3f",
         help="Fraction of all baskets that must contain an itemset.",
@@ -278,8 +272,15 @@ except ValueError as error:
 
 with st.spinner("Mining frequent itemsets and association rules..."):
     try:
+        n_transactions = int(transaction_matrix.shape[0])
         frequent_itemsets = mine_cached(transaction_matrix, min_support, max_len)
-        rules = rules_cached(frequent_itemsets, min_confidence, min_lift)
+        rules = rules_cached(frequent_itemsets, min_confidence, min_lift, n_transactions)
+    except MemoryError:
+        st.error(
+            "The settings produce too many itemsets for the available memory. "
+            "Increase minimum support or lower the maximum itemset length."
+        )
+        st.stop()
     except (ValueError, TypeError, KeyError) as error:
         st.error(f"Analysis could not be completed: {error}")
         st.stop()
@@ -359,7 +360,7 @@ with left_chart:
         yaxis_title=None,
         margin=dict(l=10, r=15, t=55, b=10),
     )
-    st.plotly_chart(top_products_figure, use_container_width=True)
+    st.plotly_chart(top_products_figure)
 
 with right_chart:
     if itemset_display.empty:
@@ -380,7 +381,7 @@ with right_chart:
             yaxis_title=None,
             margin=dict(l=10, r=15, t=55, b=10),
         )
-        st.plotly_chart(itemset_figure, use_container_width=True)
+        st.plotly_chart(itemset_figure)
 
 st.subheader("Support, confidence, and lift")
 if rules.empty:
@@ -406,7 +407,7 @@ else:
         yaxis_title="Confidence",
         margin=dict(l=10, r=15, t=55, b=10),
     )
-    st.plotly_chart(scatter_figure, use_container_width=True)
+    st.plotly_chart(scatter_figure)
 
 st.subheader("Product association heatmap")
 st.plotly_chart(
@@ -414,7 +415,6 @@ st.plotly_chart(
         transaction_matrix,
         popular_products["Product"].tolist(),
     ),
-    use_container_width=True,
 )
 st.caption(
     "Each cell shows the number of baskets containing both products. "
@@ -466,13 +466,13 @@ recommendation_products = sorted(transaction_matrix.columns.tolist())
 fallback_rules = (
     rules
     if min_lift == 0
-    else rules_cached(frequent_itemsets, min_confidence, 0.0)
+    else rules_cached(frequent_itemsets, min_confidence, 0.0, n_transactions)
 )
 single_item_rules = rules.loc[
     rules["antecedents"].map(lambda items: len(items) == 1)
 ]
 default_recommendation_rules = (
-    rules
+    single_item_rules
     if not single_item_rules.empty
     else fallback_rules.loc[
         fallback_rules["antecedents"].map(lambda items: len(items) == 1)

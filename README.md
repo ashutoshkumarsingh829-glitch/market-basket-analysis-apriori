@@ -9,7 +9,9 @@ are not hardcoded.
 
 - Bundled grocery transactions plus CSV upload.
 - Three input layouts: long item rows, one delimited basket per row, or wide
-  product columns.
+  product columns. Uploads may use `,` `;` tab or `|` delimiters, UTF-8 or
+  Latin-1 encoding, ragged rows, and may have no header row (untick *First row
+  contains column names*).
 - Configurable transaction/product column mapping, including combined
   identifiers such as member number + date.
 - Cleaning for missing values, blank product names, whitespace/case
@@ -101,6 +103,10 @@ layout in the sidebar:
    products.
 
 Set the support, confidence, lift, and maximum itemset length in the sidebar.
+The default minimum support is 0.001 (about 15 of the 14,963 bundled baskets);
+with the bundled data this gives roughly 750 itemsets and 94 rules at lift >= 1.
+Raising support to 0.003 leaves only pairs and about 13 rules, because grocery
+baskets in this dataset are small (about 2.5 items).
 Review the one-hot matrix and preprocessing summary, then download itemset and
 rule CSV reports from their respective sections.
 
@@ -123,7 +129,36 @@ conditional frequency of the consequent given the antecedent. Lift compares
 that confidence with the consequent's overall support; lift above 1 indicates
 positive association, not causation.
 
+## Tests
+
+```bash
+python -m pip install pytest
+python -m pytest -q
+```
+
+The tests cover cleaning, one-hot encoding, Apriori support values, rule
+confidence/lift, recommendations with the lift fallback, CSV reading and
+compatibility with different MLxtend versions.
+
+## Deploy to Streamlit Community Cloud
+
+1. Create a GitHub repository and push this folder so that `app.py`,
+   `requirements.txt` and `dataset/groceries.csv` are in the repository root.
+2. Sign in at <https://share.streamlit.io> with GitHub and choose
+   **Create app**.
+3. Select the repository and branch, set the main file path to `app.py`, and
+   click **Deploy**. Streamlit installs `requirements.txt` automatically and
+   gives you a public `*.streamlit.app` link.
+4. If the build fails, open **Manage app > Logs**. Choosing Python 3.12 under
+   *Advanced settings* is the usual fix for library-compatibility errors.
+
 ## Troubleshooting
+
+- `TypeError ... num_itemsets`: caused by calling MLxtend's `association_rules`
+  without the transaction count in MLxtend 0.23.2+; this project already
+  handles both old and new versions.
+- Very low support on a large upload can use a lot of memory; raise the
+  minimum support or lower the maximum itemset length.
 
 - If no itemsets appear, lower minimum support.
 - If no rules appear, lower minimum confidence or lift, or use a lower support.

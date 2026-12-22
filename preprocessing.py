@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import re
+from io import StringIO
 from typing import Any, Sequence
 
 import pandas as pd
@@ -10,10 +12,78 @@ import pandas as pd
 
 CANONICAL_COLUMNS = ["transaction_id", "product"]
 
+# Text that really means "no product" even though it is not an empty cell.
+PLACEHOLDER_NAMES = {"nan", "none", "null", "nil", "n/a", "#n/a", "na", "-", "?"}
+
 
 def _clean_product(value: Any) -> str:
-    """Normalize whitespace and case so equivalent product names are grouped."""
-    return re.sub(r"\s+", " ", str(value)).strip().casefold()
+    """Normalize a product name so spelling variants are grouped together.
+
+    Lower-cases, turns underscores into spaces, collapses repeated whitespace,
+    strips stray punctuation around the name and maps placeholders such as
+    "NaN" or "N/A" to an empty string (which the callers treat as blank).
+    """
+    text = str(value).replace("_", " ")
+    text = re.sub(r"\s+", " ", text).strip().strip(".,;:!\"'").strip().casefold()
+    return "" if text in PLACEHOLDER_NAMES else text
+
+
+def read_csv_bytes(contents: bytes, has_header: bool = True) -> pd.DataFrame:
+    """Read uploaded CSV bytes into a DataFrame of strings.
+
+    Handles a UTF-8 BOM, Latin-1 files, ``,`` ``;`` tab and ``|`` delimiters,
+    files without a header row and ragged rows (different numbers of columns,
+    typical for one-basket-per-row files). Raises ``ValueError`` with a
+    readable message when the file cannot be used.
+    """
+    if not contents or not contents.strip():
+        raise ValueError("The uploaded CSV is empty.")
+    if contents.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0")):
+        raise ValueError(
+            "This looks like an Excel workbook, not a CSV. Use Save As > CSV first."
+        )
+    if b"\x00" in contents[:4096]:
+        raise ValueError("The file looks binary rather than a text CSV.")
+
+    try:
+        text = contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = contents.decode("latin-1")  # latin-1 accepts any byte sequence
+
+    first_line = next((line for line in text.splitlines() if line.strip()), "")
+    counts = {sep: first_line.count(sep) for sep in (",", ";", "\t", "|")}
+    separator = max(counts, key=counts.get) if max(counts.values()) else ","
+
+    try:
+        rows = list(csv.reader(StringIO(text), delimiter=separator))
+    except csv.Error as error:
+        raise ValueError(f"Could not parse the CSV: {error}") from error
+    rows = [row for row in rows if any(cell.strip() for cell in row)]
+    if not rows:
+        raise ValueError("The uploaded CSV does not contain any data.")
+
+    width = max(len(row) for row in rows)
+    if has_header:
+        names: list[str] = []
+        for position in range(width):
+            name = rows[0][position].strip() if position < len(rows[0]) else ""
+            name = name or f"column_{position + 1}"
+            while name in names:  # keep column names unique
+                name += "_2"
+            names.append(name)
+        body = rows[1:]
+    else:
+        names = [f"item_{position + 1}" for position in range(width)]
+        body = rows
+    if not body:
+        raise ValueError("The CSV contains a header but no transaction rows.")
+
+    # Pad short rows and turn empty cells into real missing values.
+    data = pd.DataFrame(
+        [row + [""] * (width - len(row)) for row in body], columns=names, dtype="object"
+    )
+    data = data.apply(lambda column: column.map(lambda v: v.strip() if isinstance(v, str) else v))
+    return data.mask(data == "")  # empty cells become NaN, like pandas.read_csv does
 
 
 def preprocess_transactions(
